@@ -1,0 +1,32 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "config/app_config.c"
+        "network/wifi_prov.c"
+        "network/dns_server.c"
+        "web/web_server.c"
+        "servo/servo.c"
+        "ntfy/ntfy_poller.c"
+        "mqtt/mqtt_listener.c"
+    INCLUDE_DIRS
+        "."
+        "config"
+        "network"
+        "web"
+        "servo"
+        "ntfy"
+        "mqtt"
+    PRIV_REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_event
+        esp_netif
+        esp_http_server
+        esp_http_client
+        esp_timer
+        esp-tls
+        mbedtls
+        mqtt
+        lwip
+        driver
+)
