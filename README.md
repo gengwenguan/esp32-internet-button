@@ -1,53 +1,82 @@
-| Supported Targets | ESP32 | ESP32-C2 | ESP32-C3 | ESP32-C5 | ESP32-C6 | ESP32-C61 | ESP32-H2 | ESP32-H21 | ESP32-H4 | ESP32-P4 | ESP32-S2 | ESP32-S3 | Linux |
-| ----------------- | ----- | -------- | -------- | -------- | -------- | --------- | -------- | --------- | -------- | -------- | -------- | -------- | ----- |
+| Supported Targets | ESP32 | ESP32-C2 | ESP32-C3 | ESP32-C5 | ESP32-C6 | ESP32-C61 | ESP32-H2 | ESP32-H21 | ESP32-H4 | ESP32-P4 | ESP32-S2 | ESP32-S3 |
+| ----------------- | ----- | -------- | -------- | -------- | -------- | --------- | -------- | --------- | -------- | -------- | -------- | -------- |
 
-# Hello World Example
+# ESP32 Internet Button（互联网按键）
 
-Starts a FreeRTOS task to print "Hello World".
+基于 ESP-IDF 的物联网"远程按键"固件：通过 MQTT 接收触发消息，驱动舵机模拟物理按键点击。支持 SoftAP + Captive Portal 网页配网、内置 Web 配置页。采用**「舵机 + 多动作」两层模型**：每个物理舵机占一路 GPIO 通道、有唯一静止角度，其下可挂载多个动作，每个动作转到不同角度并由独立 MQTT topic 触发——因此一个舵机即可实现"左转开灯、右转关灯"这类多功能场景。
 
-(See the README.md file in the upper level 'examples' directory for more information about examples.)
+## 功能特性
 
-## How to use example
+- **网页配网**：首次上电进入 `APSTA` 模式，开放热点 `ESP32-Button-Prov`，配合 Captive Portal 自动弹出配网页，填写目标 WiFi 即可联网；连上后自动关闭热点切回 STA。失联会自动重启热点便于重新配网（重连集中节流，配网期间让出射频保证配网页稳定）。
+- **舵机 + 多动作模型**：每个**舵机**有 GPIO、唯一静止角度（idle）；其下挂载多个**动作**，每个动作有目标角度、保持时长、独立 MQTT topic。触发某动作 = 转到该角度保持 hold_ms 再回到舵机的静止角度。
+- **MQTT 触发**：连接可配置的 MQTT broker，为每个启用动作订阅其 topic，收到消息按 topic 路由到对应 (舵机, 动作)。QoS 0，按舵机通道各自 5 秒去重。broker / topic 变化由后台 supervisor 任务每秒检测并自动重连、重新订阅。
+- **数量上限（芯片自适应）**：舵机数 = `min(8, SOC_LEDC_CHANNEL_NUM)`（ESP32/S2/S3 为 8，C3/C6/H2 为 6），每舵机最多 4 个动作。换芯片只需 `idf.py set-target` 重新编译，无需改代码。
+- **舵机控制**：基于 LEDC，50Hz PWM，SG90 标定（500µs→0°，2500µs→180°），所有通道共享一个定时器、各自绑定 GPIO。
+- **GPIO 芯片自适应校验**：用 `GPIO_IS_VALID_OUTPUT_GPIO()` 按当前芯片判定有效输出引脚，叠加排除 Flash/PSRAM 占用引脚；strapping（启动敏感）引脚不禁用但在 Web 下拉项标注 ⚠️ 警告。
+- **Web 配置页**：内置单页 HTML，可在线增删舵机、增删动作，配置 GPIO（下拉框只列当前芯片可用引脚）、静止/目标角度、topic，并可单独测试每个动作。状态区展示芯片型号、IPv4、IPv6、SSID 等。
+- **配置持久化**：所有配置通过 NVS（舵机列表以 blob 形式）保存，掉电不丢失，加载时做完整校验，非法配置回退默认值。
 
-Follow detailed instructions provided specifically for this example.
+## 启动流程
 
-Select the instructions depending on Espressif chip installed on your development board:
+`app_main()`（见 `main/main.c`）依次执行：
 
-- [ESP32 Getting Started Guide](https://docs.espressif.com/projects/esp-idf/en/stable/get-started/index.html)
-- [ESP32-S2 Getting Started Guide](https://docs.espressif.com/projects/esp-idf/en/latest/esp32s2/get-started/index.html)
+1. 初始化 NVS。
+2. `app_config_init()` 加载持久化配置。
+3. `servo_init()` 初始化舵机子系统，并按当前舵机配置绑定/归位各通道。
+4. `wifi_prov_init()` 启动网络栈、SoftAP+STA 配网与 Web 服务。
+5. `mqtt_listener_start()` 启动 MQTT 监听任务。
 
-
-## Example folder contents
-
-The project **hello_world** contains one source file in C language [hello_world_main.c](main/hello_world_main.c). The file is located in folder [main](main).
-
-ESP-IDF projects are built using CMake. The project build configuration is contained in `CMakeLists.txt` files that provide set of directives and instructions describing the project's source files and targets (executable, library, or both).
-
-Below is short explanation of remaining files in the project folder.
+## 模块结构
 
 ```
-├── CMakeLists.txt
-├── pytest_hello_world.py      Python script used for automated testing
-├── main
-│   ├── CMakeLists.txt
-│   └── hello_world_main.c
-└── README.md                  This is the file you are currently reading
+main/
+├── main.c                  应用入口与启动编排
+├── config/app_config.*     配置管理（NVS 持久化、校验、舵机对齐）
+├── network/wifi_prov.*     WiFi 配网（SoftAP+STA / Captive Portal）
+├── network/dns_server.*    Captive Portal 用的 DNS 服务器
+├── web/web_server.*        HTTP 服务器与 REST API
+├── web/pages.h             内置 HTML 页面
+├── servo/servo.*           舵机（LEDC PWM）控制与 GPIO 校验
+└── mqtt/mqtt_listener.*    MQTT 订阅监听与动作路由
 ```
 
-For more information on structure and contents of ESP-IDF projects, please refer to Section [Build System](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/build-system.html) of the ESP-IDF Programming Guide.
+## HTTP 接口
+
+| 方法 | 路径 | 说明 |
+| ---- | ---- | ---- |
+| GET  | `/`            | 返回配置/控制网页 |
+| POST | `/connect`     | 提交 WiFi 配网凭据（form: `ssid`、`password`） |
+| GET  | `/api/status`  | 设备状态 JSON（chip/mode/ssid/ip/ipv6/gateway、max_servos/max_actions 等） |
+| GET  | `/api/config`  | 当前配置 JSON（含舵机数组，每舵机嵌套动作数组，及当前芯片可用 GPIO 列表） |
+| POST | `/api/config`  | 更新配置（form-urlencoded，舵机列表整组替换；字段 `sv{i}_*` 与 `sv{i}_a{j}_*`） |
+| POST | `/api/click?sv=I&act=J` | 立即触发舵机 I 的动作 J 一次（缺省 `sv=0&act=0`） |
+
+## 硬件连接
+
+- 舵机信号线接所配置的 GPIO（默认引脚见 Web 配置页 / `app_config` 默认值）。
+- 舵机建议外部 5V 供电，与 ESP32 共地；多舵机请注意供电电流。
+- ESP32 GPIO 输出为 3.3V 逻辑电平，SG90 等舵机通常可正常识别。
+
+## 编译与烧录
+
+```bash
+idf.py set-target esp32         # 或其它受支持目标
+idf.py build
+idf.py -p PORT flash monitor
+```
+
+## 使用步骤
+
+1. 烧录后上电，用手机/电脑连接开放热点 `ESP32-Button-Prov`。
+2. 系统弹出 Captive Portal（或浏览器访问 `192.168.4.1`），填写目标 WiFi 并提交。
+3. 设备联网后通过路由器分配的 IP 访问配置页，配置 MQTT broker，并为每个舵机设置 GPIO、静止角度，再为其下各动作配置目标角度、保持时长与 topic。
+4. 向某动作的 topic 发布任意消息即可触发该舵机转到对应角度；也可在网页用"测试"按钮直接验证单个动作。
 
 ## Troubleshooting
 
-* Program upload failure
+* 上传失败：运行 `idf.py -p PORT monitor` 并复位开发板查看日志；必要时在 `menuconfig` 中降低下载波特率重试。
 
-    * Hardware connection is not correct: run `idf.py -p PORT monitor`, and reboot your board to see if there are any output logs.
-    * The baud rate for downloading is too high: lower your baud rate in the `menuconfig` menu, and try again.
+## 技术支持与反馈
 
-## Technical support and feedback
-
-Please use the following feedback channels:
-
-* For technical queries, go to the [esp32.com](https://esp32.com/) forum
-* For a feature request or bug report, create a [GitHub issue](https://github.com/espressif/esp-idf/issues)
-
-We will get back to you as soon as possible.
+* 技术问题：[esp32.com](https://esp32.com/) 论坛
+* 功能请求或 Bug：在本仓库提交 issue

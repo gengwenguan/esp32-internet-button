@@ -1,16 +1,22 @@
 #ifndef SERVO_H
 #define SERVO_H
 
+#include <stdbool.h>
+#include <stdint.h>
 #include "esp_err.h"
+#include "soc/soc_caps.h"
 
-// 舵机 PWM 信号输出引脚（连接 SG90 的信号线 / 橙色线）。
-//
-// 调试技巧：测试 ntfy 链路 / 业务逻辑时，如果不希望真的触发实物按键
-// 点击，可以把 GPIO 改成一个空闲、未连接舵机的引脚（例如 GPIO 2 自带
-// 板载 LED，方便观察），重新烧录后舵机不会动作但代码路径仍然完整。
-//   测试用：    #define SERVO_PWM_GPIO   2
-//   生产部署：  #define SERVO_PWM_GPIO   13
-#define SERVO_PWM_GPIO         13
+// 期望支持的最大舵机（模拟按钮）数量上限。
+#define SERVO_DESIRED_MAX_CHANNELS   8
+
+// 实际支持数量 = min(期望上限, 当前芯片 LEDC 通道数)。
+// 每路舵机占用一个 LEDC channel；ESP32/S2/S3 有 8 路，C3/C6/H2 仅 6 路，
+// 故按芯片自适应封顶，避免在通道不足的芯片上配置失败。
+#if SOC_LEDC_CHANNEL_NUM < SERVO_DESIRED_MAX_CHANNELS
+#define SERVO_MAX_CHANNELS     SOC_LEDC_CHANNEL_NUM
+#else
+#define SERVO_MAX_CHANNELS     SERVO_DESIRED_MAX_CHANNELS
+#endif
 
 // SG90 标定（不同舵机略有差异，必要时微调）
 #define SERVO_MIN_PULSE_US     500     // 对应 0°
@@ -18,23 +24,66 @@
 #define SERVO_FREQ_HZ          50      // 周期 20ms
 
 /**
- * @brief 初始化舵机 PWM（LEDC 50Hz）
+ * @brief 初始化舵机子系统（配置共享的 LEDC 50Hz timer）
+ *
+ * 仅初始化定时器，不绑定任何 GPIO 通道。具体通道由 servo_attach()
+ * 按 Web 配置动态绑定。
  */
 esp_err_t servo_init(void);
 
 /**
- * @brief 设置舵机角度（0~180 度）
+ * @brief 在指定逻辑通道上绑定一个 GPIO 输出（幂等）
+ *
+ * @param ch    逻辑通道索引（0 ~ SERVO_MAX_CHANNELS-1）
+ * @param gpio  PWM 输出引脚
+ *
+ * 若该通道已绑定到相同 GPIO 则直接返回成功；绑定到不同 GPIO 则重绑。
  */
-esp_err_t servo_set_angle(int angle_deg);
+esp_err_t servo_attach(int ch, int gpio);
+
+/**
+ * @brief 解绑指定逻辑通道（停止 PWM 输出）
+ */
+esp_err_t servo_detach(int ch);
+
+/**
+ * @brief 设置指定通道舵机角度（0~180 度）
+ */
+esp_err_t servo_set_angle(int ch, int angle_deg);
 
 /**
  * @brief 模拟一次按键点击：
  *  从 idle_angle 转到 press_angle 保持 hold_ms 后回到 idle_angle
  *
+ * @param ch          逻辑通道索引
  * @param press_angle 按下角度（如 60）
  * @param idle_angle  抬起角度（如 90）
  * @param hold_ms     按下持续毫秒数（如 200）
  */
-esp_err_t servo_click(int press_angle, int idle_angle, int hold_ms);
+esp_err_t servo_click(int ch, int press_angle, int idle_angle, int hold_ms);
+
+/**
+ * @brief 判断指定 GPIO 是否可安全用作舵机 PWM 输出
+ *
+ * 基于 ESP-IDF 的 GPIO_IS_VALID_OUTPUT_GPIO()（按当前编译的芯片型号自适应），
+ * 再叠加排除 SPI Flash / PSRAM 占用引脚。strapping 引脚不在此屏蔽，
+ * 仅由 servo_gpio_is_strapping() 提示警告。
+ */
+bool servo_gpio_is_allowed(int gpio);
+
+/**
+ * @brief 判断指定 GPIO 是否为 strapping（启动电平敏感）引脚
+ *
+ * 这类引脚物理上可输出 PWM，但上电瞬间电平会影响芯片启动模式，
+ * 接舵机有抖动风险。Web 端据此给出警告而非硬性禁止。
+ */
+bool servo_gpio_is_strapping(int gpio);
+
+/**
+ * @brief 返回当前芯片的 GPIO 编号上限（SOC_GPIO_PIN_COUNT）
+ *
+ * 供上层（如 Web）遍历 0~count-1 枚举可用引脚。
+ */
+int servo_gpio_pin_count(void);
 
 #endif // SERVO_H

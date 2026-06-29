@@ -11,11 +11,15 @@
 
 void wifi_prov_init(void);
 
+/* Web 配网页提交新凭据后调用：标记已存在凭据，使后台重连任务开始节流重试。 */
+void wifi_prov_notify_credentials_set(void);
+
 typedef struct {
     char mode[16];
     char ssid[33];
     char ip[16];
     char gateway[16];
+    char ipv6[46];        /* STA 全球/ULA IPv6 地址（无则为空串） */
     bool web_available;
 } wifi_prov_status_t;
 

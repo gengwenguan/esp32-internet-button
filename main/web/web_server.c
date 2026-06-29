@@ -123,6 +123,7 @@ static esp_err_t connect_post_handler(httpd_req_t *req)
     strlcpy((char *)wifi_config.sta.password, password, sizeof(wifi_config.sta.password));
 
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    wifi_prov_notify_credentials_set();
     esp_wifi_disconnect();
     ESP_ERROR_CHECK(esp_wifi_connect());
 
@@ -130,113 +131,236 @@ static esp_err_t connect_post_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-/* GET /api/config -> 返回当前配置 JSON */
+/* GET /api/config -> 返回当前配置 JSON（含舵机/动作嵌套数组与芯片可用 GPIO 列表） */
 static esp_err_t api_config_get(httpd_req_t *req)
 {
     app_config_t cfg;
     app_config_get(&cfg);
 
-    char body[APP_CONFIG_NTFY_URL_MAX_LEN
-              + APP_CONFIG_MQTT_URI_MAX_LEN
-              + APP_CONFIG_MQTT_TOPIC_MAX_LEN
-              + 384];
-    snprintf(body, sizeof(body),
-             "{\"ntfy_enabled\":%s,\"ntfy_url\":\"%s\","
-             "\"poll_interval_s\":%u,"
-             "\"mqtt_enabled\":%s,\"mqtt_broker_uri\":\"%s\",\"mqtt_topic\":\"%s\","
-             "\"servo_idle_angle\":%u,\"servo_press_angle\":%u,\"servo_hold_ms\":%u}",
-             cfg.ntfy_enabled ? "true" : "false",
-             cfg.ntfy_url,
-             (unsigned)cfg.poll_interval_s,
+    /* 全局字段 + 舵机数组（每舵机含 ≤4 动作）+ 可用 GPIO 列表。
+     * 放堆上而非栈上：完整展开会逼近数 KB，压栈会撑爆 httpd 任务栈。 */
+    const size_t body_cap = APP_CONFIG_MQTT_URI_MAX_LEN
+              + (APP_CONFIG_MQTT_TOPIC_MAX_LEN + 80) * APP_CONFIG_MAX_SERVOS * APP_CONFIG_MAX_ACTIONS
+              + 100 * APP_CONFIG_MAX_SERVOS
+              + SOC_GPIO_PIN_COUNT * 18
+              + 256;
+    char *body = malloc(body_cap);
+    if (!body) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    int n = snprintf(body, body_cap,
+             "{\"mqtt_enabled\":%s,\"mqtt_broker_uri\":\"%s\","
+             "\"max_servos\":%d,\"max_actions\":%d,\"servos\":[",
              cfg.mqtt_enabled ? "true" : "false",
              cfg.mqtt_broker_uri,
-             cfg.mqtt_topic,
-             (unsigned)cfg.servo_idle_angle,
-             (unsigned)cfg.servo_press_angle,
-             (unsigned)cfg.servo_hold_ms);
+             APP_CONFIG_MAX_SERVOS, APP_CONFIG_MAX_ACTIONS);
+
+    for (uint8_t i = 0; i < cfg.servo_count && n < (int)body_cap; i++) {
+        const servo_cfg_t *s = &cfg.servos[i];
+        n += snprintf(body + n, body_cap - n,
+                 "%s{\"enabled\":%s,\"gpio\":%u,\"idle_angle\":%u,\"actions\":[",
+                 i ? "," : "",
+                 s->enabled ? "true" : "false", s->gpio, s->idle_angle);
+        for (uint8_t a = 0; a < s->action_count && n < (int)body_cap; a++) {
+            const action_cfg_t *act = &s->actions[a];
+            n += snprintf(body + n, body_cap - n,
+                     "%s{\"enabled\":%s,\"angle\":%u,\"hold_ms\":%u,\"mqtt_topic\":\"%s\"}",
+                     a ? "," : "",
+                     act->enabled ? "true" : "false",
+                     act->angle, act->hold_ms, act->mqtt_topic);
+        }
+        n += snprintf(body + n, body_cap - n, "]}");
+    }
+
+    /* 当前芯片可用 GPIO 列表：{n:编号, w:是否 strapping 警告}。 */
+    n += snprintf(body + n, body_cap - n, "],\"gpios\":[");
+    int pin_count = servo_gpio_pin_count();
+    bool first = true;
+    for (int g = 0; g < pin_count && n < (int)body_cap; g++) {
+        if (!servo_gpio_is_allowed(g)) continue;
+        n += snprintf(body + n, body_cap - n,
+                 "%s{\"n\":%d,\"w\":%d}",
+                 first ? "" : ",", g, servo_gpio_is_strapping(g) ? 1 : 0);
+        first = false;
+    }
+    snprintf(body + n, body_cap - n, "]}");
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
+    free(body);
     return ESP_OK;
 }
 
-/* POST /api/config -> form-urlencoded patch */
+/* POST /api/config -> form-urlencoded patch
+ *
+ * 全局字段：mqtt_enabled / mqtt_broker_uri
+ * 舵机列表：存在 sv_count 即视为整组替换：
+ *   sv_count=N
+ *   sv{i}_enabled / sv{i}_gpio / sv{i}_idle / sv{i}_acount   (i=0..N-1)
+ *   sv{i}_a{j}_enabled / sv{i}_a{j}_angle / sv{i}_a{j}_hold /
+ *   sv{i}_a{j}_topic                                          (j=0..acount-1)
+ */
 static esp_err_t api_config_post(httpd_req_t *req)
 {
-    char buf[APP_CONFIG_NTFY_URL_MAX_LEN + 384];
-    if (recv_body(req, buf, sizeof(buf)) != ESP_OK) {
+    /* body 与 patch 都放堆上：完整展开（多舵机×多动作）会有数 KB，
+     * 压栈会撑爆 httpd 任务栈。统一用 goto done 释放。 */
+    const size_t buf_cap = APP_CONFIG_MQTT_URI_MAX_LEN
+             + (APP_CONFIG_MQTT_TOPIC_MAX_LEN + 48) * APP_CONFIG_MAX_SERVOS * APP_CONFIG_MAX_ACTIONS
+             + 64 * APP_CONFIG_MAX_SERVOS
+             + 512;
+    char *buf = malloc(buf_cap);
+    app_config_patch_t *patch = calloc(1, sizeof(app_config_patch_t));
+    char tmp[APP_CONFIG_MQTT_TOPIC_MAX_LEN];
+    esp_err_t ret = ESP_FAIL;
+
+    if (!buf || !patch) {
+        httpd_resp_send_500(req);
+        goto done;
+    }
+
+    if (recv_body(req, buf, buf_cap) != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body too large or empty");
-        return ESP_FAIL;
+        goto done;
     }
 
-    app_config_patch_t patch = {0};
-    char tmp[APP_CONFIG_NTFY_URL_MAX_LEN];
-
-    if (form_get(buf, "ntfy_enabled", tmp, sizeof(tmp))) {
-        patch.has_ntfy_enabled = true;
-        patch.ntfy_enabled = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'T');
-    }
-    if (form_get(buf, "ntfy_url", tmp, sizeof(tmp))) {
-        patch.has_ntfy_url = true;
-        strlcpy(patch.ntfy_url, tmp, sizeof(patch.ntfy_url));
-    }
-    if (form_get(buf, "poll_interval_s", tmp, sizeof(tmp))) {
-        patch.has_poll_interval_s = true;
-        patch.poll_interval_s = (uint32_t)atoi(tmp);
-    }
     if (form_get(buf, "mqtt_enabled", tmp, sizeof(tmp))) {
-        patch.has_mqtt_enabled = true;
-        patch.mqtt_enabled = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'T');
+        patch->has_mqtt_enabled = true;
+        patch->mqtt_enabled = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'T');
     }
     if (form_get(buf, "mqtt_broker_uri", tmp, sizeof(tmp))) {
-        patch.has_mqtt_broker_uri = true;
-        strlcpy(patch.mqtt_broker_uri, tmp, sizeof(patch.mqtt_broker_uri));
-    }
-    if (form_get(buf, "mqtt_topic", tmp, sizeof(tmp))) {
-        patch.has_mqtt_topic = true;
-        strlcpy(patch.mqtt_topic, tmp, sizeof(patch.mqtt_topic));
-    }
-    if (form_get(buf, "servo_idle_angle", tmp, sizeof(tmp))) {
-        patch.has_servo_idle_angle = true;
-        patch.servo_idle_angle = (uint16_t)atoi(tmp);
-    }
-    if (form_get(buf, "servo_press_angle", tmp, sizeof(tmp))) {
-        patch.has_servo_press_angle = true;
-        patch.servo_press_angle = (uint16_t)atoi(tmp);
-    }
-    if (form_get(buf, "servo_hold_ms", tmp, sizeof(tmp))) {
-        patch.has_servo_hold_ms = true;
-        patch.servo_hold_ms = (uint16_t)atoi(tmp);
+        patch->has_mqtt_broker_uri = true;
+        strlcpy(patch->mqtt_broker_uri, tmp, sizeof(patch->mqtt_broker_uri));
     }
 
-    esp_err_t err = app_config_update(&patch);
-    if (err != ESP_OK) {
+    /* 舵机列表整组替换 */
+    if (form_get(buf, "sv_count", tmp, sizeof(tmp))) {
+        int count = atoi(tmp);
+        if (count < 1 || count > APP_CONFIG_MAX_SERVOS) {
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_send(req, "{\"error\":\"invalid servo count\"}", HTTPD_RESP_USE_STRLEN);
+            goto done;
+        }
+        patch->has_servos = true;
+        patch->servo_count = (uint8_t)count;
+        for (int i = 0; i < count; i++) {
+            servo_cfg_t *s = &patch->servos[i];
+            char key[48];
+
+            snprintf(key, sizeof(key), "sv%d_enabled", i);
+            if (form_get(buf, key, tmp, sizeof(tmp))) {
+                s->enabled = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'T');
+            }
+            snprintf(key, sizeof(key), "sv%d_gpio", i);
+            if (form_get(buf, key, tmp, sizeof(tmp))) s->gpio = (uint8_t)atoi(tmp);
+            snprintf(key, sizeof(key), "sv%d_idle", i);
+            if (form_get(buf, key, tmp, sizeof(tmp))) s->idle_angle = (uint16_t)atoi(tmp);
+
+            int acount = 0;
+            snprintf(key, sizeof(key), "sv%d_acount", i);
+            if (form_get(buf, key, tmp, sizeof(tmp))) acount = atoi(tmp);
+            if (acount < 1) acount = 1;
+            if (acount > APP_CONFIG_MAX_ACTIONS) acount = APP_CONFIG_MAX_ACTIONS;
+            s->action_count = (uint8_t)acount;
+
+            for (int j = 0; j < acount; j++) {
+                action_cfg_t *act = &s->actions[j];
+                snprintf(key, sizeof(key), "sv%d_a%d_enabled", i, j);
+                if (form_get(buf, key, tmp, sizeof(tmp))) {
+                    act->enabled = (tmp[0] == '1' || tmp[0] == 't' || tmp[0] == 'T');
+                }
+                snprintf(key, sizeof(key), "sv%d_a%d_angle", i, j);
+                if (form_get(buf, key, tmp, sizeof(tmp))) act->angle = (uint16_t)atoi(tmp);
+                snprintf(key, sizeof(key), "sv%d_a%d_hold", i, j);
+                if (form_get(buf, key, tmp, sizeof(tmp))) act->hold_ms = (uint16_t)atoi(tmp);
+                snprintf(key, sizeof(key), "sv%d_a%d_topic", i, j);
+                if (form_get(buf, key, tmp, sizeof(tmp))) {
+                    strlcpy(act->mqtt_topic, tmp, sizeof(act->mqtt_topic));
+                }
+            }
+        }
+    }
+
+    if (app_config_update(patch) != ESP_OK) {
         httpd_resp_set_type(req, "application/json");
         httpd_resp_send(req, "{\"error\":\"invalid config\"}", HTTPD_RESP_USE_STRLEN);
+        goto done;
+    }
+
+    /* 舵机配置变化：重新对齐舵机通道（绑定/解绑 GPIO 并归位）。 */
+    if (patch->has_servos) {
+        app_config_apply_servo();
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+    ret = ESP_OK;
+
+done:
+    free(buf);
+    free(patch);
+    return ret;
+}
+
+/* 从 query string 取整型参数（如 /api/click?id=2）；缺省返回 def。 */
+static int query_get_int(httpd_req_t *req, const char *key, int def)
+{
+    char query[64];
+    char val[16];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
+        return def;
+    }
+    if (httpd_query_key_value(query, key, val, sizeof(val)) != ESP_OK) {
+        return def;
+    }
+    return atoi(val);
+}
+
+/* POST /api/click?sv=I&act=J -> 立即触发舵机 I 的动作 J（缺省 sv=0,act=0） */
+static esp_err_t api_click_post(httpd_req_t *req)
+{
+    int sv  = query_get_int(req, "sv", 0);
+    int act = query_get_int(req, "act", 0);
+
+    app_config_t cfg;
+    app_config_get(&cfg);
+    if (sv < 0 || sv >= cfg.servo_count || !cfg.servos[sv].enabled) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"error\":\"invalid or disabled servo\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+    const servo_cfg_t *s = &cfg.servos[sv];
+    if (act < 0 || act >= s->action_count) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"error\":\"invalid action\"}", HTTPD_RESP_USE_STRLEN);
         return ESP_FAIL;
     }
 
-    // 让舵机马上回到新的 idle 角度，便于现场对位
-    if (patch.has_servo_idle_angle) {
-        app_config_t cfg;
-        app_config_get(&cfg);
-        servo_set_angle(cfg.servo_idle_angle);
-    }
-
+    const action_cfg_t *a = &s->actions[act];
+    servo_click(sv, a->angle, s->idle_angle, a->hold_ms);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }
 
-/* POST /api/click -> 立即触发一次模拟点击 */
-static esp_err_t api_click_post(httpd_req_t *req)
+/* 返回当前芯片型号字符串（编译期常量，IDF 已定义 CONFIG_IDF_TARGET）。 */
+static const char *chip_model_str(void)
 {
-    app_config_t cfg;
-    app_config_get(&cfg);
-    servo_click(cfg.servo_press_angle, cfg.servo_idle_angle, cfg.servo_hold_ms);
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
-    return ESP_OK;
+#if defined(CONFIG_IDF_TARGET_ESP32)
+    return "ESP32";
+#elif defined(CONFIG_IDF_TARGET_ESP32S2)
+    return "ESP32-S2";
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+    return "ESP32-S3";
+#elif defined(CONFIG_IDF_TARGET_ESP32C3)
+    return "ESP32-C3";
+#elif defined(CONFIG_IDF_TARGET_ESP32C6)
+    return "ESP32-C6";
+#elif defined(CONFIG_IDF_TARGET_ESP32H2)
+    return "ESP32-H2";
+#else
+    return "ESP32-family";
+#endif
 }
 
 /* GET /api/status -> 设备状态 JSON */
@@ -247,12 +371,13 @@ static esp_err_t api_status_get(httpd_req_t *req)
     app_config_t cfg;
     app_config_get(&cfg);
 
-    char body[384];
+    char body[512];
     snprintf(body, sizeof(body),
              "{\"mode\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"gateway\":\"%s\","
-             "\"ntfy_enabled\":%s,\"mqtt_enabled\":%s}",
+             "\"ipv6\":\"%s\",\"chip\":\"%s\",\"max_servos\":%d,\"max_actions\":%d,"
+             "\"mqtt_enabled\":%s}",
              st.mode, st.ssid, st.ip, st.gateway,
-             cfg.ntfy_enabled ? "true" : "false",
+             st.ipv6, chip_model_str(), APP_CONFIG_MAX_SERVOS, APP_CONFIG_MAX_ACTIONS,
              cfg.mqtt_enabled ? "true" : "false");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
@@ -283,7 +408,9 @@ httpd_handle_t start_webserver(void)
     httpd_handle_t server = NULL;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true;
-    config.stack_size = 6144;
+    /* 8192 而非默认 4096/6144：多个 handler 在栈上放了 app_config_t
+     * （含 buttons[8]，约 1.5KB），叠加框架开销需要更大余量。 */
+    config.stack_size = 8192;
     config.max_uri_handlers = 16;
 
     ESP_LOGI(TAG, "Starting server on port: '%d'", config.server_port);

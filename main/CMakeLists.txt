@@ -6,7 +6,6 @@ idf_component_register(
         "network/dns_server.c"
         "web/web_server.c"
         "servo/servo.c"
-        "ntfy/ntfy_poller.c"
         "mqtt/mqtt_listener.c"
     INCLUDE_DIRS
         "."
@@ -14,7 +13,6 @@ idf_component_register(
         "network"
         "web"
         "servo"
-        "ntfy"
         "mqtt"
     PRIV_REQUIRES
         nvs_flash
@@ -22,10 +20,7 @@ idf_component_register(
         esp_event
         esp_netif
         esp_http_server
-        esp_http_client
         esp_timer
-        esp-tls
-        mbedtls
         mqtt
         lwip
         driver

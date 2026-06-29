@@ -9,6 +9,7 @@
 #include "esp_mac.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "esp_netif.h"
@@ -28,6 +29,21 @@ static wifi_prov_status_t s_status = {
     .web_available = false,
 };
 
+/* 配网期 SoftAP 是否已经拉起（避免每次 STA 失联都重配 AP / 重启 DHCP，
+ * 那会反复打断正在连接 SoftAP 的手机）。 */
+static bool s_softap_up = false;
+/* 当前关联到本机 SoftAP 的客户端数量。有客户端在连时，STA 不主动发起
+ * 重连——AP/STA 共用射频，STA 重连触发的全信道扫描会挂起 SoftAP，
+ * 导致手机加载不出配网页 / 被踢下线。 */
+static volatile int s_ap_sta_count = 0;
+/* STA 重连节流时间戳：失联后不立即 connect，最少间隔 RECONNECT_MIN_INTERVAL_MS。 */
+static int64_t s_last_reconnect_us = 0;
+#define RECONNECT_MIN_INTERVAL_MS  10000
+/* 是否已拿到 STA IP（连上路由）。连上后停止后台重连尝试。 */
+static volatile bool s_sta_got_ip = false;
+/* 是否存在已保存的 STA 凭据（决定是否需要后台重连任务）。 */
+static bool s_have_sta_creds = false;
+
 static void update_status(const char *mode, const char *ssid, const char *ip, const char *gateway)
 {
     if (s_status_mutex) xSemaphoreTake(s_status_mutex, portMAX_DELAY);
@@ -42,6 +58,13 @@ static void update_web_available(bool available)
 {
     if (s_status_mutex) xSemaphoreTake(s_status_mutex, portMAX_DELAY);
     s_status.web_available = available;
+    if (s_status_mutex) xSemaphoreGive(s_status_mutex);
+}
+
+static void update_ipv6(const char *ipv6)
+{
+    if (s_status_mutex) xSemaphoreTake(s_status_mutex, portMAX_DELAY);
+    strlcpy(s_status.ipv6, ipv6 ? ipv6 : "", sizeof(s_status.ipv6));
     if (s_status_mutex) xSemaphoreGive(s_status_mutex);
 }
 
@@ -82,12 +105,14 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STACONNECTED) {
         wifi_event_ap_staconnected_t* event = (wifi_event_ap_staconnected_t*) event_data;
-        ESP_LOGI(TAG, "Station "MACSTR" joined, AID=%d",
-                 MAC2STR(event->mac), event->aid);
+        s_ap_sta_count++;
+        ESP_LOGI(TAG, "Station "MACSTR" joined, AID=%d (ap clients=%d)",
+                 MAC2STR(event->mac), event->aid, s_ap_sta_count);
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STADISCONNECTED) {
         wifi_event_ap_stadisconnected_t* event = (wifi_event_ap_stadisconnected_t*) event_data;
-        ESP_LOGI(TAG, "Station "MACSTR" left, AID=%d",
-                 MAC2STR(event->mac), event->aid);
+        if (s_ap_sta_count > 0) s_ap_sta_count--;
+        ESP_LOGI(TAG, "Station "MACSTR" left, AID=%d (ap clients=%d)",
+                 MAC2STR(event->mac), event->aid, s_ap_sta_count);
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         ESP_LOGI(TAG, "Station started");
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED) {
@@ -103,6 +128,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
         ESP_LOGI(TAG, "Got IP:" IPSTR, IP2STR(&event->ip_info.ip));
+        s_sta_got_ip = true;
 
         wifi_config_t conf;
         esp_wifi_get_config(WIFI_IF_STA, &conf);
@@ -126,23 +152,61 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
             (type == ESP_IP6_ADDR_IS_SITE_LOCAL)    ? "site-local" :
             (type == ESP_IP6_ADDR_IS_UNIQUE_LOCAL)  ? "unique-local" : "other";
         ESP_LOGI(TAG, "Got IPv6 (%s): " IPV6STR, type_str, IPV62STR(event->ip6_info.ip));
+        /* 只展示可路由地址（全球 / ULA）；link-local 对用户无意义，跳过。 */
+        if (type == ESP_IP6_ADDR_IS_GLOBAL || type == ESP_IP6_ADDR_IS_UNIQUE_LOCAL) {
+            char ip6_str[46];
+            snprintf(ip6_str, sizeof(ip6_str), IPV6STR, IPV62STR(event->ip6_info.ip));
+            update_ipv6(ip6_str);
+        }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         ESP_LOGI(TAG, "Station disconnected");
+        s_sta_got_ip = false;
 
         update_status("disconnected", NULL, "", "");
+        update_ipv6("");
 
-        // 失联后重启 SoftAP，方便重新配网
-        wifi_mode_t mode;
-        esp_wifi_get_mode(&mode);
-        if (mode != WIFI_MODE_APSTA) {
-            ESP_LOGI(TAG, "Connection lost! Restarting SoftAP for reconfiguration...");
-            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_mode(WIFI_MODE_APSTA));
+        /* 失联后确保 SoftAP 在线以便重新配网，但只拉起一次：
+         * 反复 set_mode/configure_softap/start_dns 会不断重启 AP 与 DHCP，
+         * 把正在连接 SoftAP 的手机一次次踢掉。 */
+        if (!s_softap_up) {
+            wifi_mode_t mode;
+            esp_wifi_get_mode(&mode);
+            if (mode != WIFI_MODE_APSTA) {
+                ESP_LOGI(TAG, "Connection lost! Restarting SoftAP for reconfiguration...");
+                ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_mode(WIFI_MODE_APSTA));
+            }
+            ESP_ERROR_CHECK_WITHOUT_ABORT(configure_softap());
+            start_dns_server();
+            s_softap_up = true;
+            update_status("ap", EXAMPLE_ESP_WIFI_SSID, "192.168.4.1", "");
         }
-        ESP_ERROR_CHECK_WITHOUT_ABORT(configure_softap());
-        start_dns_server();
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect());
+        /* 不在此处直接 esp_wifi_connect()：重连由 reconnect_task 统一节流调度，
+         * 避免在手机连着 SoftAP 时触发扫描把它踢下线。 */
+    }
+}
 
-        update_status("ap", EXAMPLE_ESP_WIFI_SSID, "192.168.4.1", "");
+/* 后台重连调度任务：仅在「有凭据 / 尚未拿到 IP / 没有手机连着 SoftAP /
+ * 距上次尝试已超过节流间隔」时才发起 esp_wifi_connect()。
+ * 把重连从事件回调里抽出来集中节流，避免扫描风暴打断配网。 */
+static void reconnect_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(2000));
+
+        if (!s_have_sta_creds || s_sta_got_ip) {
+            continue;   /* 无凭据，或已连上路由：无需重连 */
+        }
+        if (s_ap_sta_count > 0) {
+            continue;   /* 有手机正在配网：让出射频，别扫描 */
+        }
+        int64_t now = esp_timer_get_time();
+        if (now - s_last_reconnect_us < (int64_t)RECONNECT_MIN_INTERVAL_MS * 1000) {
+            continue;   /* 节流窗口内 */
+        }
+        s_last_reconnect_us = now;
+        ESP_LOGI(TAG, "Background STA reconnect attempt");
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect());
     }
 }
 
@@ -186,6 +250,7 @@ void wifi_prov_init(void)
         if (strlen((char *)wifi_config.sta.ssid) > 0) {
             ESP_LOGI(TAG, "Found saved credentials for SSID: %s", wifi_config.sta.ssid);
             update_status("connecting", (char *)wifi_config.sta.ssid, "", "");
+            s_have_sta_creds = true;
 
             ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
             ESP_ERROR_CHECK(esp_wifi_start());
@@ -199,6 +264,9 @@ void wifi_prov_init(void)
             if (start_webserver()) {
                 update_web_available(true);
             }
+            /* 启动后台重连任务：连不上时由它节流重试，并在 SoftAP 有客户端
+             * 配网时让出射频。STA 失联后事件处理会自动拉起 SoftAP。 */
+            xTaskCreate(reconnect_task, "wifi_reconn", 3072, NULL, 3, NULL);
             return;
         }
     }
@@ -207,6 +275,7 @@ void wifi_prov_init(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     ESP_ERROR_CHECK(configure_softap());
     ESP_ERROR_CHECK(esp_wifi_start());
+    s_softap_up = true;
 
     ESP_LOGI(TAG, "wifi_init_softap finished. SSID:%s channel:%d",
              EXAMPLE_ESP_WIFI_SSID, 1);
@@ -220,4 +289,16 @@ void wifi_prov_init(void)
     if (start_webserver()) {
         update_web_available(true);
     }
+
+    /* 启动后台重连任务：用户在配网页提交凭据后，由它在安全时机
+     * （无手机连着 SoftAP、节流间隔已过）发起连接重试。 */
+    xTaskCreate(reconnect_task, "wifi_reconn", 3072, NULL, 3, NULL);
+}
+
+void wifi_prov_notify_credentials_set(void)
+{
+    s_have_sta_creds = true;
+    s_sta_got_ip = false;
+    /* 允许立即重试一次：把节流时间戳回拨，让 reconnect_task 尽快尝试。 */
+    s_last_reconnect_us = 0;
 }
