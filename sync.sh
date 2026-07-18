@@ -7,7 +7,7 @@
 set -euo pipefail
 
 REMOTE_USER="root"
-REMOTE_HOST="2409:8a1e:7a54:f240:945f:84d6:7afe:d51b"
+REMOTE_HOST="2409:8a1e:7a56:b330:72c9:12ff:fe1c:2f67"
 REMOTE_DIR="/mnt/c/work/esp32-internet-button"
 
 LOCAL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

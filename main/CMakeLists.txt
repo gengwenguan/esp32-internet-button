@@ -5,6 +5,7 @@ idf_component_register(
         "network/wifi_prov.c"
         "network/dns_server.c"
         "web/web_server.c"
+        "web/web_log.c"
         "servo/servo.c"
         "mqtt/mqtt_listener.c"
     INCLUDE_DIRS

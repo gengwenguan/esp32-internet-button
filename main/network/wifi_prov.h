@@ -25,4 +25,7 @@ typedef struct {
 
 void wifi_prov_get_status(wifi_prov_status_t *out);
 
+/* STA 已获取可用 IPv4 地址，可供 MQTT 等上层网络客户端启动。 */
+bool wifi_prov_sta_has_ip(void);
+
 #endif // WIFI_PROV_H

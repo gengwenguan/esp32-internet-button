@@ -63,6 +63,16 @@ esp_err_t servo_set_angle(int ch, int angle_deg);
 esp_err_t servo_click(int ch, int press_angle, int idle_angle, int hold_ms);
 
 /**
+ * @brief 将一次点击提交到指定舵机的异步队列
+ *
+ * 每个物理舵机有独立 worker，同一舵机的动作按顺序执行，不同舵机可并行。
+ * 本函数不等待舵机动作完成，适合 MQTT / HTTP 等网络事件回调。
+ *
+ * @return ESP_OK 提交成功；ESP_ERR_TIMEOUT 队列已满；其它值表示通道不可用
+ */
+esp_err_t servo_click_async(int ch, int press_angle, int idle_angle, int hold_ms);
+
+/**
  * @brief 判断指定 GPIO 是否可安全用作舵机 PWM 输出
  *
  * 基于 ESP-IDF 的 GPIO_IS_VALID_OUTPUT_GPIO()（按当前编译的芯片型号自适应），

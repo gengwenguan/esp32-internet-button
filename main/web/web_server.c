@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <errno.h>
 
 #include "esp_http_server.h"
 #include "web_server.h"
@@ -14,6 +15,8 @@
 #include "wifi_prov.h"
 #include "app_config.h"
 #include "servo.h"
+#include "mqtt_listener.h"
+#include "web_log.h"
 
 static const char *TAG = "web_server";
 
@@ -134,8 +137,12 @@ static esp_err_t connect_post_handler(httpd_req_t *req)
 /* GET /api/config -> 返回当前配置 JSON（含舵机/动作嵌套数组与芯片可用 GPIO 列表） */
 static esp_err_t api_config_get(httpd_req_t *req)
 {
-    app_config_t cfg;
-    app_config_get(&cfg);
+    app_config_t *cfg = malloc(sizeof(app_config_t));
+    if (!cfg) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    app_config_get(cfg);
 
     /* 全局字段 + 舵机数组（每舵机含 ≤4 动作）+ 可用 GPIO 列表。
      * 放堆上而非栈上：完整展开会逼近数 KB，压栈会撑爆 httpd 任务栈。 */
@@ -146,18 +153,19 @@ static esp_err_t api_config_get(httpd_req_t *req)
               + 256;
     char *body = malloc(body_cap);
     if (!body) {
+        free(cfg);
         httpd_resp_send_500(req);
         return ESP_FAIL;
     }
     int n = snprintf(body, body_cap,
              "{\"mqtt_enabled\":%s,\"mqtt_broker_uri\":\"%s\","
              "\"max_servos\":%d,\"max_actions\":%d,\"servos\":[",
-             cfg.mqtt_enabled ? "true" : "false",
-             cfg.mqtt_broker_uri,
+             cfg->mqtt_enabled ? "true" : "false",
+             cfg->mqtt_broker_uri,
              APP_CONFIG_MAX_SERVOS, APP_CONFIG_MAX_ACTIONS);
 
-    for (uint8_t i = 0; i < cfg.servo_count && n < (int)body_cap; i++) {
-        const servo_cfg_t *s = &cfg.servos[i];
+    for (uint8_t i = 0; i < cfg->servo_count && n < (int)body_cap; i++) {
+        const servo_cfg_t *s = &cfg->servos[i];
         n += snprintf(body + n, body_cap - n,
                  "%s{\"enabled\":%s,\"gpio\":%u,\"idle_angle\":%u,\"actions\":[",
                  i ? "," : "",
@@ -189,6 +197,7 @@ static esp_err_t api_config_get(httpd_req_t *req)
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
     free(body);
+    free(cfg);
     return ESP_OK;
 }
 
@@ -237,6 +246,7 @@ static esp_err_t api_config_post(httpd_req_t *req)
     if (form_get(buf, "sv_count", tmp, sizeof(tmp))) {
         int count = atoi(tmp);
         if (count < 1 || count > APP_CONFIG_MAX_SERVOS) {
+            httpd_resp_set_status(req, "400 Bad Request");
             httpd_resp_set_type(req, "application/json");
             httpd_resp_send(req, "{\"error\":\"invalid servo count\"}", HTTPD_RESP_USE_STRLEN);
             goto done;
@@ -282,10 +292,14 @@ static esp_err_t api_config_post(httpd_req_t *req)
     }
 
     if (app_config_update(patch) != ESP_OK) {
+        httpd_resp_set_status(req, "400 Bad Request");
         httpd_resp_set_type(req, "application/json");
         httpd_resp_send(req, "{\"error\":\"invalid config\"}", HTTPD_RESP_USE_STRLEN);
         goto done;
     }
+
+    /* 先让 MQTT 退出 ready，避免配置切换期间继续按旧表接收动作。 */
+    mqtt_listener_notify_config_changed();
 
     /* 舵机配置变化：重新对齐舵机通道（绑定/解绑 GPIO 并归位）。 */
     if (patch->has_servos) {
@@ -322,25 +336,57 @@ static esp_err_t api_click_post(httpd_req_t *req)
     int sv  = query_get_int(req, "sv", 0);
     int act = query_get_int(req, "act", 0);
 
-    app_config_t cfg;
-    app_config_get(&cfg);
-    if (sv < 0 || sv >= cfg.servo_count || !cfg.servos[sv].enabled) {
-        httpd_resp_set_type(req, "application/json");
-        httpd_resp_send(req, "{\"error\":\"invalid or disabled servo\"}", HTTPD_RESP_USE_STRLEN);
+    app_config_t *cfg = malloc(sizeof(app_config_t));
+    if (!cfg) {
+        httpd_resp_send_500(req);
         return ESP_FAIL;
     }
-    const servo_cfg_t *s = &cfg.servos[sv];
+    app_config_get(cfg);
+
+    esp_err_t ret = ESP_OK;
+    const char *err_msg = NULL;
+    const char *err_status = NULL;
+
+    if (sv < 0 || sv >= cfg->servo_count || !cfg->servos[sv].enabled) {
+        err_status = "400 Bad Request";
+        err_msg = "{\"error\":\"invalid or disabled servo\"}";
+        ret = ESP_FAIL;
+        goto done;
+    }
+    const servo_cfg_t *s = &cfg->servos[sv];
     if (act < 0 || act >= s->action_count) {
-        httpd_resp_set_type(req, "application/json");
-        httpd_resp_send(req, "{\"error\":\"invalid action\"}", HTTPD_RESP_USE_STRLEN);
-        return ESP_FAIL;
+        err_status = "400 Bad Request";
+        err_msg = "{\"error\":\"invalid action\"}";
+        ret = ESP_FAIL;
+        goto done;
     }
 
     const action_cfg_t *a = &s->actions[act];
-    servo_click(sv, a->angle, s->idle_angle, a->hold_ms);
+    if (!a->enabled) {
+        err_status = "409 Conflict";
+        err_msg = "{\"error\":\"disabled action\"}";
+        ret = ESP_FAIL;
+        goto done;
+    }
+    esp_err_t err = servo_click_async(sv, a->angle, s->idle_angle, a->hold_ms);
+    if (err != ESP_OK) {
+        err_status = "503 Service Unavailable";
+        err_msg = "{\"error\":\"servo queue unavailable\"}";
+        ret = ESP_FAIL;
+        goto done;
+    }
+
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
-    return ESP_OK;
+    httpd_resp_send(req, "{\"ok\":true,\"queued\":true}", HTTPD_RESP_USE_STRLEN);
+
+done:
+    if (err_msg) {
+        httpd_resp_set_status(req, err_status);
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, err_msg, HTTPD_RESP_USE_STRLEN);
+    }
+    free(cfg);
+    return ret;
 }
 
 /* 返回当前芯片型号字符串（编译期常量，IDF 已定义 CONFIG_IDF_TARGET）。 */
@@ -368,20 +414,76 @@ static esp_err_t api_status_get(httpd_req_t *req)
 {
     wifi_prov_status_t st;
     wifi_prov_get_status(&st);
-    app_config_t cfg;
-    app_config_get(&cfg);
+    app_config_t *cfg = malloc(sizeof(app_config_t));
+    if (!cfg) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    app_config_get(cfg);
+    mqtt_listener_status_t mqtt;
+    mqtt_listener_get_status(&mqtt);
 
-    char body[512];
+    char body[640];
     snprintf(body, sizeof(body),
              "{\"mode\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"gateway\":\"%s\","
              "\"ipv6\":\"%s\",\"chip\":\"%s\",\"max_servos\":%d,\"max_actions\":%d,"
-             "\"mqtt_enabled\":%s}",
+             "\"mqtt_enabled\":%s,\"mqtt_state\":\"%s\",\"mqtt_ready\":%s,"
+             "\"mqtt_network_ready\":%s,\"mqtt_topics\":%d,"
+             "\"mqtt_subscribed\":%d,\"mqtt_last_error\":%d}",
              st.mode, st.ssid, st.ip, st.gateway,
              st.ipv6, chip_model_str(), APP_CONFIG_MAX_SERVOS, APP_CONFIG_MAX_ACTIONS,
-             cfg.mqtt_enabled ? "true" : "false");
+             cfg->mqtt_enabled ? "true" : "false",
+             mqtt_listener_state_name(mqtt.state),
+             mqtt.state == MQTT_LISTENER_READY ? "true" : "false",
+             mqtt.network_ready ? "true" : "false",
+             mqtt.configured_topics, mqtt.subscribed_topics,
+             (int)mqtt.last_error);
+    free(cfg);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
+}
+
+/* GET /api/logs?since=N -> 返回 N 之后的增量日志。 */
+static esp_err_t api_logs_get(httpd_req_t *req)
+{
+    uint64_t since = 0;
+    char query[64];
+    char value[24];
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "since", value, sizeof(value)) == ESP_OK) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long long parsed = strtoull(value, &end, 10);
+        if (errno != 0 || end == value || *end != '\0') {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid log cursor");
+            return ESP_FAIL;
+        }
+        since = (uint64_t)parsed;
+    }
+
+    char *body = NULL;
+    size_t body_len = 0;
+    uint64_t next_cursor = since;
+    bool dropped = false;
+    esp_err_t err =
+        web_log_snapshot(since, &body, &body_len, &next_cursor, &dropped);
+    if (err != ESP_OK) {
+        httpd_resp_send_500(req);
+        return err;
+    }
+
+    char cursor_header[24];
+    snprintf(cursor_header, sizeof(cursor_header), "%llu",
+             (unsigned long long)next_cursor);
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Log-Cursor", cursor_header);
+    httpd_resp_set_hdr(req, "X-Log-Dropped", dropped ? "1" : "0");
+    err = httpd_resp_send(req, body, body_len);
+    free(body);
+    return err;
 }
 
 /* 404 -> 重定向 / （Captive Portal） */
@@ -401,10 +503,13 @@ static const httpd_uri_t uris[] = {
     URI("/api/config",  HTTP_POST, api_config_post),
     URI("/api/click",   HTTP_POST, api_click_post),
     URI("/api/status",  HTTP_GET,  api_status_get),
+    URI("/api/logs",    HTTP_GET,  api_logs_get),
 };
 
 httpd_handle_t start_webserver(void)
 {
+    ESP_ERROR_CHECK_WITHOUT_ABORT(web_log_init());
+
     httpd_handle_t server = NULL;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true;

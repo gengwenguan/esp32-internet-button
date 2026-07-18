@@ -76,6 +76,11 @@ void wifi_prov_get_status(wifi_prov_status_t *out)
     if (s_status_mutex) xSemaphoreGive(s_status_mutex);
 }
 
+bool wifi_prov_sta_has_ip(void)
+{
+    return s_sta_got_ip;
+}
+
 static esp_err_t configure_softap(void)
 {
     wifi_config_t ap_config = {
@@ -142,6 +147,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         // 切回 STA 模式，关闭 SoftAP，提升性能
         ESP_LOGI(TAG, "Connected to Router! Stopping SoftAP...");
         esp_wifi_set_mode(WIFI_MODE_STA);
+        s_softap_up = false;
         stop_dns_server();
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_GOT_IP6) {
         ip_event_got_ip6_t *event = (ip_event_got_ip6_t *)event_data;

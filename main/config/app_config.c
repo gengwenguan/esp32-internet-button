@@ -59,11 +59,9 @@ static bool is_valid_mqtt_uri(const char *uri)
     size_t len = strlen(uri);
     if (len == 0) return false;
     if (len >= APP_CONFIG_MQTT_URI_MAX_LEN) return false;
-    /* 接受 mqtt:// mqtts:// ws:// wss:// 四种 esp-mqtt 支持的 scheme */
+    /* 接受 mqtt:// ws:// 两种明文 scheme */
     return strncmp(uri, "mqtt://",  7) == 0 ||
-           strncmp(uri, "mqtts://", 8) == 0 ||
-           strncmp(uri, "ws://",    5) == 0 ||
-           strncmp(uri, "wss://",   6) == 0;
+           strncmp(uri, "ws://",    5) == 0;
 }
 
 static bool is_valid_mqtt_topic(const char *topic)
