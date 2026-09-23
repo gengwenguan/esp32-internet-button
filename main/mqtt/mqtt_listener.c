@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "mqtt_client.h"
 
 static const char *TAG = "mqtt_listener";
@@ -30,6 +31,8 @@ static const char *TAG = "mqtt_listener";
 /* 配置轮询间隔：每秒检查一次 app_config，若 broker uri / topic 列表
  * 变化则重启 mqtt 客户端连接。MQTT 自身的连接管理由 esp-mqtt 后台维护。 */
 #define CONFIG_POLL_MS     1000
+#define MQTT_RETRY_BACKOFF_MS 10000
+#define MQTT_CLIENT_TASK_STACK 4096
 
 /* 订阅条目总上限：所有舵机的所有动作。 */
 #define MAX_TOPICS         (APP_CONFIG_MAX_SERVOS * APP_CONFIG_MAX_ACTIONS)
@@ -364,6 +367,7 @@ static esp_err_t restart_client(const app_config_t *cfg)
         .session.keepalive = 30,
         .network.reconnect_timeout_ms = 2000,
         .buffer.out_size = MQTT_SUBSCRIBE_OUT_BUFFER,
+        .task.stack_size = MQTT_CLIENT_TASK_STACK,
     };
 
     esp_mqtt_client_handle_t client = esp_mqtt_client_init(&mc);
@@ -395,6 +399,12 @@ static esp_err_t restart_client(const app_config_t *cfg)
     }
 
     status_set_state(MQTT_LISTENER_CONNECTING, ESP_OK, 0);
+    // #region debug-point C:heap-before-mqtt-task
+    ESP_LOGI(TAG, "[DEBUG] MQTT task start: internal_free=%u largest=%u stack=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)MQTT_CLIENT_TASK_STACK);
+    // #endregion
     err = esp_mqtt_client_start(s_client);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_mqtt_client_start failed: %s", esp_err_to_name(err));
@@ -409,37 +419,49 @@ static esp_err_t restart_client(const app_config_t *cfg)
     return ESP_OK;
 }
 
-/* 比较一张已构建好的订阅表与当前生效快照是否一致。 */
-static bool table_differs(const topic_entry_t *tbl, int n)
+/* 直接比较 app_config 与当前订阅快照，避免常驻一份 MAX_TOPICS 候选表。 */
+static bool config_topics_differ(const app_config_t *cfg, int *configured_count)
 {
-    if (n != s_topic_count) return true;
-    for (int i = 0; i < n; i++) {
-        if (tbl[i].servo_ch   != s_topics[i].servo_ch ||
-            tbl[i].angle      != s_topics[i].angle ||
-            tbl[i].idle_angle != s_topics[i].idle_angle ||
-            tbl[i].hold_ms    != s_topics[i].hold_ms ||
-            strcmp(tbl[i].topic, s_topics[i].topic) != 0) {
-            return true;
+    int n = 0;
+    bool differs = false;
+    for (int i = 0; i < cfg->servo_count && i < APP_CONFIG_MAX_SERVOS; i++) {
+        const servo_cfg_t *servo = &cfg->servos[i];
+        if (!servo->enabled) continue;
+        for (int a = 0; a < servo->action_count && n < MAX_TOPICS; a++) {
+            const action_cfg_t *action = &servo->actions[a];
+            if (!action->enabled || action->mqtt_topic[0] == '\0') continue;
+
+            if (n >= s_topic_count) {
+                differs = true;
+            } else {
+                const topic_entry_t *active = &s_topics[n];
+                if (active->servo_ch != i ||
+                    active->angle != action->angle ||
+                    active->idle_angle != servo->idle_angle ||
+                    active->hold_ms != action->hold_ms ||
+                    strcmp(active->topic, action->mqtt_topic) != 0) {
+                    differs = true;
+                }
+            }
+            n++;
         }
     }
-    return false;
+    *configured_count = n;
+    return differs || n != s_topic_count;
 }
 
 /* 监控配置变化的轻量级任务：每秒看看 broker uri / 订阅表 / enabled
  * 是否变化，变化则重启 / 停止客户端。
  *
- * cfg（约 5KB）与候选订阅表（约 4KB）都放堆上：本任务栈仅 4096，
- * 放栈上会溢出（多舵机×多动作重构后 app_config_t 显著变大）。 */
+ * cfg 放堆上；订阅差异直接与 s_topics 比较，避免再分配候选表。 */
 static void mqtt_supervisor_task(void *arg)
 {
     (void)arg;
     app_config_t *cfg = malloc(sizeof(app_config_t));
-    topic_entry_t *cand = malloc(sizeof(topic_entry_t) * MAX_TOPICS);
-    if (!cfg || !cand) {
+    if (!cfg) {
         ESP_LOGE(TAG, "supervisor: out of memory");
         status_set_state(MQTT_LISTENER_ERROR, ESP_ERR_NO_MEM, 0);
         free(cfg);
-        free(cand);
         s_supervisor_task = NULL;
         vTaskDelete(NULL);
         return;
@@ -447,9 +469,10 @@ static void mqtt_supervisor_task(void *arg)
 
     bool previous_network_ready = false;
     for (;;) {
+        uint32_t wait_ms = CONFIG_POLL_MS;
         app_config_get(cfg);
         int cand_n = 0;
-        build_topic_table(cfg, cand, &cand_n);
+        bool topics_changed = config_topics_differ(cfg, &cand_n);
         bool network_ready = wifi_prov_sta_has_ip();
         status_set_context(network_ready, cand_n);
 
@@ -459,7 +482,7 @@ static void mqtt_supervisor_task(void *arg)
 
         bool config_changed =
             strcmp(cfg->mqtt_broker_uri, s_active_uri) != 0 ||
-            table_differs(cand, cand_n);
+            topics_changed;
 
         if (!want_running) {
             if (s_client) {
@@ -476,7 +499,9 @@ static void mqtt_supervisor_task(void *arg)
             status_set_state(MQTT_LISTENER_WAIT_NETWORK, ESP_OK, 0);
         } else if (!s_client || config_changed) {
             ESP_LOGI(TAG, "MQTT (re)config: uri=%s", cfg->mqtt_broker_uri);
-            restart_client(cfg);
+            if (restart_client(cfg) != ESP_OK) {
+                wait_ms = MQTT_RETRY_BACKOFF_MS;
+            }
         } else if (!previous_network_ready) {
             /* Wi-Fi 恢复后跳过 esp-mqtt 默认重连等待，立即尝试恢复。 */
             if (esp_mqtt_client_reconnect(s_client) == ESP_OK) {
@@ -486,7 +511,7 @@ static void mqtt_supervisor_task(void *arg)
         }
 
         previous_network_ready = network_ready;
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CONFIG_POLL_MS));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
     }
 }
 
@@ -499,7 +524,7 @@ esp_err_t mqtt_listener_start(void)
     /* esp-mqtt 自身有后台任务管理连接 / 重连 / 心跳，
      * 这里再起一个轻量 supervisor 用来响应 Web 配置变化即可。 */
     BaseType_t ok = xTaskCreate(mqtt_supervisor_task, "mqtt_sup",
-                                4096, NULL, 4, &s_supervisor_task);
+                                3072, NULL, 4, &s_supervisor_task);
     if (ok != pdPASS) {
         s_supervisor_task = NULL;
         vSemaphoreDelete(s_status_mutex);

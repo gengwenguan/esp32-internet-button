@@ -15,7 +15,7 @@ static const char *TAG = "servo";
 #define SERVO_LEDC_MODE        LEDC_LOW_SPEED_MODE
 #define SERVO_LEDC_DUTY_RES    LEDC_TIMER_13_BIT   // 13bit -> 8192
 #define SERVO_PERIOD_US        (1000000 / SERVO_FREQ_HZ)  // 20000us
-#define SERVO_ACTION_QUEUE_LEN 8
+#define SERVO_ACTION_QUEUE_LEN 4
 #define SERVO_WORKER_STACK     3584
 
 /* 每个逻辑通道映射到一个 LEDC channel：通道 i -> LEDC_CHANNEL_i。

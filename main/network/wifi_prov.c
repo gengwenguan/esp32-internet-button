@@ -11,6 +11,7 @@
 #include "esp_event.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "nvs_flash.h"
 #include "esp_netif.h"
 #include "lwip/err.h"
@@ -121,6 +122,13 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         ESP_LOGI(TAG, "Station started");
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED) {
+        // #region debug-point A:heap-at-association
+        ESP_LOGI(TAG, "[DEBUG] STA associated: internal_free=%u largest=%u minimum=%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        // #endregion
+
         /* 连上 AP 立即触发 IPv6 链路本地地址生成；
          * 之后会自动收到 RA 并通过 SLAAC 获得全球 IPv6 地址。 */
         esp_netif_t *sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
@@ -132,6 +140,12 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
+        // #region debug-point A:heap-at-ipv4
+        ESP_LOGI(TAG, "[DEBUG] IPv4 acquired: internal_free=%u largest=%u minimum=%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        // #endregion
         ESP_LOGI(TAG, "Got IP:" IPSTR, IP2STR(&event->ip_info.ip));
         s_sta_got_ip = true;
 
@@ -147,6 +161,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         // 切回 STA 模式，关闭 SoftAP，提升性能
         ESP_LOGI(TAG, "Connected to Router! Stopping SoftAP...");
         esp_wifi_set_mode(WIFI_MODE_STA);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(WIFI_PS_NONE));
         s_softap_up = false;
         stop_dns_server();
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_GOT_IP6) {
@@ -209,6 +224,17 @@ static void reconnect_task(void *arg)
         int64_t now = esp_timer_get_time();
         if (now - s_last_reconnect_us < (int64_t)RECONNECT_MIN_INTERVAL_MS * 1000) {
             continue;   /* 节流窗口内 */
+        }
+        // #region debug-point B:association-before-reconnect
+        wifi_ap_record_t ap_info;
+        esp_err_t ap_state = esp_wifi_sta_get_ap_info(&ap_info);
+        ESP_LOGI(TAG, "[DEBUG] reconnect check: associated=%d got_ip=%d internal_free=%u largest=%u",
+                 ap_state == ESP_OK, s_sta_got_ip,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        // #endregion
+        if (ap_state == ESP_OK) {
+            continue;   /* 已关联时等待 DHCP，避免重复 connect() 打断握手。 */
         }
         s_last_reconnect_us = now;
         ESP_LOGI(TAG, "Background STA reconnect attempt");

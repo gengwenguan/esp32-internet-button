@@ -7,7 +7,7 @@
 #include "freertos/FreeRTOS.h"
 #include "esp_log_write.h"
 
-#define WEB_LOG_ENTRY_COUNT     64
+#define WEB_LOG_ENTRY_COUNT     16
 #define WEB_LOG_ENTRY_TEXT_SIZE 192
 
 typedef struct {

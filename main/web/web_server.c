@@ -4,10 +4,12 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <errno.h>
+#include <limits.h>
 
 #include "esp_http_server.h"
 #include "web_server.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_wifi.h"
 #include "esp_system.h"
 
@@ -19,6 +21,19 @@
 #include "web_log.h"
 
 static const char *TAG = "web_server";
+
+static esp_err_t send_text_chunked(httpd_req_t *req, const char *text)
+{
+    const size_t chunk_size = 1024;
+    size_t len = strlen(text);
+    for (size_t off = 0; off < len; off += chunk_size) {
+        size_t n = len - off;
+        if (n > chunk_size) n = chunk_size;
+        esp_err_t err = httpd_resp_send_chunk(req, text + off, n);
+        if (err != ESP_OK) return err;
+    }
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
 
 /* ---------- url decode ---------- */
 static void url_decode(char *dst, const char *src, size_t max_len)
@@ -97,8 +112,7 @@ static esp_err_t recv_body(httpd_req_t *req, char *buf, size_t buf_len)
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html");
-    httpd_resp_send(req, index_html, HTTPD_RESP_USE_STRLEN);
-    return ESP_OK;
+    return send_text_chunked(req, index_html);
 }
 
 static esp_err_t connect_post_handler(httpd_req_t *req)
@@ -130,8 +144,8 @@ static esp_err_t connect_post_handler(httpd_req_t *req)
     esp_wifi_disconnect();
     ESP_ERROR_CHECK(esp_wifi_connect());
 
-    httpd_resp_send(req, success_html, HTTPD_RESP_USE_STRLEN);
-    return ESP_OK;
+    httpd_resp_set_type(req, "text/html");
+    return send_text_chunked(req, success_html);
 }
 
 /* GET /api/config -> 返回当前配置 JSON（含舵机/动作嵌套数组与芯片可用 GPIO 列表） */
@@ -144,13 +158,14 @@ static esp_err_t api_config_get(httpd_req_t *req)
     }
     app_config_get(cfg);
 
-    /* 全局字段 + 舵机数组（每舵机含 ≤4 动作）+ 可用 GPIO 列表。
-     * 放堆上而非栈上：完整展开会逼近数 KB，压栈会撑爆 httpd 任务栈。 */
-    const size_t body_cap = APP_CONFIG_MQTT_URI_MAX_LEN
-              + (APP_CONFIG_MQTT_TOPIC_MAX_LEN + 80) * APP_CONFIG_MAX_SERVOS * APP_CONFIG_MAX_ACTIONS
-              + 100 * APP_CONFIG_MAX_SERVOS
-              + SOC_GPIO_PIN_COUNT * 18
-              + 256;
+    /* 按实际配置计容量，避免按全部舵机和动作上限申请内存。 */
+    size_t body_cap = APP_CONFIG_MQTT_URI_MAX_LEN
+                    + SOC_GPIO_PIN_COUNT * 18 + 256;
+    for (uint8_t i = 0; i < cfg->servo_count; i++) {
+        body_cap += 100;
+        body_cap += (APP_CONFIG_MQTT_TOPIC_MAX_LEN + 80) *
+                    cfg->servos[i].action_count;
+    }
     char *body = malloc(body_cap);
     if (!body) {
         free(cfg);
@@ -212,20 +227,36 @@ static esp_err_t api_config_get(httpd_req_t *req)
  */
 static esp_err_t api_config_post(httpd_req_t *req)
 {
-    /* body 与 patch 都放堆上：完整展开（多舵机×多动作）会有数 KB，
-     * 压栈会撑爆 httpd 任务栈。统一用 goto done 释放。 */
-    const size_t buf_cap = APP_CONFIG_MQTT_URI_MAX_LEN
-             + (APP_CONFIG_MQTT_TOPIC_MAX_LEN + 48) * APP_CONFIG_MAX_SERVOS * APP_CONFIG_MAX_ACTIONS
-             + 64 * APP_CONFIG_MAX_SERVOS
-             + 512;
+    /* 只按实际请求长度分配，计算出的上限仅用于拒绝异常大请求。 */
+    const size_t max_body_len = APP_CONFIG_MQTT_URI_MAX_LEN
+              + (APP_CONFIG_MQTT_TOPIC_MAX_LEN + 48) *
+                APP_CONFIG_MAX_SERVOS * APP_CONFIG_MAX_ACTIONS
+              + 64 * APP_CONFIG_MAX_SERVOS
+              + 512;
+    if (req->content_len <= 0 || (size_t)req->content_len >= max_body_len) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body too large or empty");
+        return ESP_FAIL;
+    }
+
+    // #region debug-point D:config-save-heap
+    ESP_LOGI(TAG, "[DEBUG] config POST begin: len=%u free=%u largest=%u",
+             (unsigned)req->content_len,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    // #endregion
+
+    const size_t buf_cap = (size_t)req->content_len + 1;
     char *buf = malloc(buf_cap);
     app_config_patch_t *patch = calloc(1, sizeof(app_config_patch_t));
     char tmp[APP_CONFIG_MQTT_TOPIC_MAX_LEN];
+    bool apply_servos = false;
     esp_err_t ret = ESP_FAIL;
 
     if (!buf || !patch) {
+        free(buf);
+        free(patch);
         httpd_resp_send_500(req);
-        goto done;
+        return ESP_FAIL;
     }
 
     if (recv_body(req, buf, buf_cap) != ESP_OK) {
@@ -291,24 +322,48 @@ static esp_err_t api_config_post(httpd_req_t *req)
         }
     }
 
-    if (app_config_update(patch) != ESP_OK) {
-        httpd_resp_set_status(req, "400 Bad Request");
-        httpd_resp_set_type(req, "application/json");
-        httpd_resp_send(req, "{\"error\":\"invalid config\"}", HTTPD_RESP_USE_STRLEN);
+    /* 解析完成后立即释放请求体，避免与配置更新的完整快照重叠。 */
+    free(buf);
+    buf = NULL;
+    apply_servos = patch->has_servos;
+    // #region debug-point D:config-save-heap
+    ESP_LOGI(TAG, "[DEBUG] config POST parsed: free=%u largest=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    // #endregion
+
+    esp_err_t update_err = app_config_update(patch);
+    if (update_err != ESP_OK) {
+        free(patch);
+        patch = NULL;
+        if (update_err == ESP_ERR_INVALID_ARG) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_send(req, "{\"error\":\"invalid config\"}",
+                            HTTPD_RESP_USE_STRLEN);
+        } else {
+            httpd_resp_send_500(req);
+        }
         goto done;
     }
 
-    /* 先让 MQTT 退出 ready，避免配置切换期间继续按旧表接收动作。 */
-    mqtt_listener_notify_config_changed();
-
-    /* 舵机配置变化：重新对齐舵机通道（绑定/解绑 GPIO 并归位）。 */
-    if (patch->has_servos) {
-        app_config_apply_servo();
-    }
+    /* 响应发送前释放大 patch，为 TCP 发送缓冲留出连续内存。 */
+    free(patch);
+    patch = NULL;
+    // #region debug-point D:config-save-heap
+    ESP_LOGI(TAG, "[DEBUG] config POST persisted: free=%u largest=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    // #endregion
 
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
-    ret = ESP_OK;
+    ret = httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+
+    /* 配置已经持久化；响应发出后再触发运行时重载，避免阻塞浏览器。 */
+    mqtt_listener_notify_config_changed();
+    if (apply_servos) {
+        app_config_apply_servo();
+    }
 
 done:
     free(buf);
@@ -316,25 +371,42 @@ done:
     return ret;
 }
 
-/* 从 query string 取整型参数（如 /api/click?id=2）；缺省返回 def。 */
-static int query_get_int(httpd_req_t *req, const char *key, int def)
+/* 从 query string 取整型参数（如 /api/click?id=2）；缺失或非法返回 false。 */
+static bool query_get_int(httpd_req_t *req, const char *key, int *out)
 {
     char query[64];
     char val[16];
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
-        return def;
+        return false;
     }
     if (httpd_query_key_value(query, key, val, sizeof(val)) != ESP_OK) {
-        return def;
+        return false;
     }
-    return atoi(val);
+
+    char *end = NULL;
+    errno = 0;
+    long parsed = strtol(val, &end, 10);
+    if (errno != 0 || end == val || *end != '\0' || parsed < INT_MIN || parsed > INT_MAX) {
+        return false;
+    }
+    *out = (int)parsed;
+    return true;
 }
 
-/* POST /api/click?sv=I&act=J -> 立即触发舵机 I 的动作 J（缺省 sv=0,act=0） */
-static esp_err_t api_click_post(httpd_req_t *req)
+/* GET/POST /api/click?sv=I&act=J -> 立即触发舵机 I 的动作 J。 */
+static esp_err_t api_click_handler(httpd_req_t *req)
 {
-    int sv  = query_get_int(req, "sv", 0);
-    int act = query_get_int(req, "act", 0);
+    int sv = -1;
+    int act = -1;
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    if (!query_get_int(req, "sv", &sv) || !query_get_int(req, "act", &act)) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"error\":\"missing or invalid sv/act\"}",
+                        HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
 
     app_config_t *cfg = malloc(sizeof(app_config_t));
     if (!cfg) {
@@ -501,7 +573,8 @@ static const httpd_uri_t uris[] = {
     URI("/connect",     HTTP_POST, connect_post_handler),
     URI("/api/config",  HTTP_GET,  api_config_get),
     URI("/api/config",  HTTP_POST, api_config_post),
-    URI("/api/click",   HTTP_POST, api_click_post),
+    URI("/api/click",   HTTP_GET,  api_click_handler),
+    URI("/api/click",   HTTP_POST, api_click_handler),
     URI("/api/status",  HTTP_GET,  api_status_get),
     URI("/api/logs",    HTTP_GET,  api_logs_get),
 };
@@ -513,9 +586,10 @@ httpd_handle_t start_webserver(void)
     httpd_handle_t server = NULL;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true;
-    /* 8192 而非默认 4096/6144：多个 handler 在栈上放了 app_config_t
-     * （含 buttons[8]，约 1.5KB），叠加框架开销需要更大余量。 */
-    config.stack_size = 8192;
+    config.recv_wait_timeout = 10;
+    config.send_wait_timeout = 10;
+    /* 大配置和响应体均已改为堆分配，6KB 足够处理约 1KB 的状态响应。 */
+    config.stack_size = 6144;
     config.max_uri_handlers = 16;
 
     ESP_LOGI(TAG, "Starting server on port: '%d'", config.server_port);

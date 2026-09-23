@@ -1,0 +1,12 @@
+# ESP32 Internet Button 自定义分区表（物理 Flash 4MB）
+#
+# 设计要点：
+#  - 保留单个 3MB factory app 槽，兼容已烧录设备的现有布局，避免迁移时
+#    强制擦除 Flash。
+#  - nvs 保留 24KB(0x6000)，用于 Wi-Fi 与 app_config 持久化。
+#  - 当前不启用 OTA 分区。
+#
+# Name,    Type, SubType,  Offset,   Size,     Flags
+nvs,       data, nvs,      0x9000,   0x6000,
+phy_init,  data, phy,      0xf000,   0x1000,
+factory,   app,  factory,  0x10000,  0x300000,

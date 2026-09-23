@@ -17,7 +17,7 @@ static const char *TAG = "app_config";
 /* MQTT 默认值：连 EMQX 公共 broker，topic 后缀建议改成自己生成的随机串。
  * 公共 broker 没有鉴权，topic 名就是事实上的"密码"，越长越好。 */
 #define DEFAULT_MQTT_URI      "mqtt://broker.emqx.io:1883"
-#define DEFAULT_ACT_TOPIC     "geng-door-open-d8f3a1c9b7/click"
+#define DEFAULT_ACT_TOPIC     "geng-door-off"
 #define DEFAULT_SERVO_GPIO    13
 #define DEFAULT_SERVO_IDLE    90
 #define DEFAULT_ACT_ANGLE     60
@@ -196,9 +196,7 @@ esp_err_t app_config_init(void)
             strlcpy(s_config.mqtt_broker_uri, DEFAULT_MQTT_URI, sizeof(s_config.mqtt_broker_uri));
         }
 
-        /* 读取舵机列表（blob）。任何一步失败或校验不过都保留内置默认值。
-         * svs 数组较大（servos[8]≈4.6KB），放堆上：本函数在 main 任务
-         * （栈仅 3584）执行，放栈上会溢出。 */
+        /* 读取舵机列表（blob）。任何一步失败或校验不过都保留内置默认值。 */
         uint8_t sv_cnt = 0;
         servo_cfg_t *svs = malloc(sizeof(servo_cfg_t) * APP_CONFIG_MAX_SERVOS);
         if (svs) {
@@ -250,27 +248,32 @@ void app_config_get(app_config_t *out)
 
 void app_config_apply_servo(void)
 {
-    /* app_config_t 现在较大（servos[8]×actions[4]，约 4~5KB），不能放栈上：
-     * 本函数会被 main 任务（栈仅 3584）和 web handler 调用，栈拷贝会溢出。
-     * 故堆分配。 */
-    app_config_t *cfg = malloc(sizeof(app_config_t));
-    if (!cfg) {
-        ESP_LOGE(TAG, "apply_servo: out of memory");
-        return;
+    typedef struct {
+        bool enabled;
+        uint8_t gpio;
+        uint16_t idle_angle;
+    } servo_apply_cfg_t;
+
+    /* 应用硬件只需要 4 个小字段组，不复制含 MQTT topic 的完整配置。 */
+    servo_apply_cfg_t desired[APP_CONFIG_MAX_SERVOS] = {0};
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    for (int ch = 0; ch < APP_CONFIG_MAX_SERVOS; ch++) {
+        if (ch >= s_config.servo_count) break;
+        desired[ch].enabled = s_config.servos[ch].enabled;
+        desired[ch].gpio = s_config.servos[ch].gpio;
+        desired[ch].idle_angle = s_config.servos[ch].idle_angle;
     }
-    app_config_get(cfg);
+    xSemaphoreGive(s_mutex);
 
     for (int ch = 0; ch < APP_CONFIG_MAX_SERVOS; ch++) {
-        bool want = ch < cfg->servo_count && cfg->servos[ch].enabled;
-        if (want) {
-            if (servo_attach(ch, cfg->servos[ch].gpio) == ESP_OK) {
-                servo_set_angle(ch, cfg->servos[ch].idle_angle);
+        if (desired[ch].enabled) {
+            if (servo_attach(ch, desired[ch].gpio) == ESP_OK) {
+                servo_set_angle(ch, desired[ch].idle_angle);
             }
         } else {
             servo_detach(ch);
         }
     }
-    free(cfg);
 }
 
 esp_err_t app_config_update(const app_config_patch_t *patch)
@@ -278,7 +281,7 @@ esp_err_t app_config_update(const app_config_patch_t *patch)
     if (!patch) return ESP_ERR_INVALID_ARG;
     if (!s_mutex) return ESP_ERR_INVALID_STATE;
 
-    /* next 是完整 app_config_t（约 5KB），放堆上：本函数在 httpd
+    /* next 是完整 app_config_t（约 2.3KB），放堆上：本函数在 httpd
      * 任务里被调用，叠加其它局部放栈上有溢出风险。 */
     app_config_t *next = malloc(sizeof(app_config_t));
     if (!next) return ESP_ERR_NO_MEM;

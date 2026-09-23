@@ -6,12 +6,16 @@
 #include "esp_err.h"
 #include "soc/soc_caps.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // 期望支持的最大舵机（模拟按钮）数量上限。
-#define SERVO_DESIRED_MAX_CHANNELS   8
+#define SERVO_DESIRED_MAX_CHANNELS   4
 
 // 实际支持数量 = min(期望上限, 当前芯片 LEDC 通道数)。
-// 每路舵机占用一个 LEDC channel；ESP32/S2/S3 有 8 路，C3/C6/H2 仅 6 路，
-// 故按芯片自适应封顶，避免在通道不足的芯片上配置失败。
+// 每路舵机占用一个 LEDC channel；按芯片自适应封顶，避免在通道不足的
+// 芯片上配置失败。
 #if SOC_LEDC_CHANNEL_NUM < SERVO_DESIRED_MAX_CHANNELS
 #define SERVO_MAX_CHANNELS     SOC_LEDC_CHANNEL_NUM
 #else
@@ -95,5 +99,9 @@ bool servo_gpio_is_strapping(int gpio);
  * 供上层（如 Web）遍历 0~count-1 枚举可用引脚。
  */
 int servo_gpio_pin_count(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // SERVO_H

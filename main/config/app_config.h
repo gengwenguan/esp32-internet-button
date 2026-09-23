@@ -7,6 +7,10 @@
 #include "esp_err.h"
 #include "servo.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define APP_CONFIG_MQTT_URI_MAX_LEN     128
 #define APP_CONFIG_MQTT_TOPIC_MAX_LEN   128
 
@@ -71,5 +75,9 @@ esp_err_t app_config_update(const app_config_patch_t *patch);
  * idle 角度；否则解绑。启动时与 Web 修改舵机配置后调用即可让硬件生效。
  */
 void      app_config_apply_servo(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // APP_CONFIG_H
